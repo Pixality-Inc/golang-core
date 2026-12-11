@@ -50,6 +50,7 @@ type Impl struct {
 	triggers       map[string]ActionTriggerFunc
 	logsDir        *string
 	logFilePrefix  *string
+	commandOptions []cli.Option
 }
 
 func New(
@@ -73,6 +74,7 @@ func New(
 		triggers:       triggers,
 		logsDir:        nil,
 		logFilePrefix:  nil,
+		commandOptions: nil,
 	}
 
 	for _, opt := range options {
@@ -392,7 +394,9 @@ func (f *Impl) runActionCommand(ctx context.Context, env *Env, action Action) (*
 		return nil, fmt.Errorf("get action '%s' environment: %w", action.Name, err)
 	}
 
-	cliOptions := make([]cli.Option, 0)
+	cliOptions := make([]cli.Option, 0, len(f.commandOptions))
+
+	cliOptions = append(cliOptions, f.commandOptions...)
 
 	if workDir != "" {
 		cliOptions = append(cliOptions, cli.WithWorkDir(workDir))

@@ -81,6 +81,25 @@ func (c *Impl) Exec(ctx context.Context, args []string, options ...Option) (Resu
 
 	exitCode, stdout, stderr, err := ExecCommand(cmd, true)
 
+	if request.processGroupStop != nil {
+		killProcessGroup(log, cmd)
+
+		// the command exited with 0, but a child it left in the group held the
+		// output pipes past the grace: the pipes are closed and the child is killed
+		// with the group above, the command itself succeeded. a cancellation that
+		// comes after the command exited does not signal the group, os/exec only
+		// waits for the pipes then, so it ends the same way
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			log.WithFields(map[string]any{
+				"logger": "cmd",
+				"grace":  cmd.WaitDelay.String(),
+			}).Warnf("command exited, its group held the pipes past the grace, closed them: %s", command)
+
+			exitCode = 0
+			err = nil
+		}
+	}
+
 	var exitErr *exec.ExitError
 
 	switch {
@@ -139,6 +158,10 @@ func (c *Impl) buildCommand(ctx context.Context, request *Request, args []string
 
 	if request.stderr != nil {
 		cmd.Stderr = request.stderr
+	}
+
+	if request.processGroupStop != nil {
+		setProcessGroupStop(cmd, *request.processGroupStop)
 	}
 
 	return cmd
