@@ -927,6 +927,7 @@ func newS3Transport(responseHeaderTimeout time.Duration) *http.Transport {
 		ExpectContinueTimeout: 1 * time.Second,
 		DisableCompression:    true,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		ReadBufferSize:        64 << 10, // See BenchmarkDownloadBuffer for streaming GETs.
 	}
 }
 
