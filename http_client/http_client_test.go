@@ -17,6 +17,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func writeTestString(t *testing.T, writer io.Writer, value string) {
+	t.Helper()
+
+	if _, err := io.WriteString(writer, value); err != nil {
+		t.Errorf("write test response: %v", err)
+	}
+}
+
 // test config implementation
 type testConfig struct {
 	baseUrl            string
@@ -395,4 +403,41 @@ func TestNewClientImpl_WithCircuitBreakerFromConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, client)
 	require.NotNil(t, client.circuitBreaker, "circuit breaker should be created from config")
+}
+
+func TestClientImpl_GetTruncatedResponse(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		writeTestString(t, w, "abc")
+	}))
+	defer server.Close()
+
+	for _, stream := range []bool{false, true} {
+		client := newTestClient(t, &ConfigYaml{BaseUrlValue: server.URL, StreamResponseBodyValue: stream})
+		response, err := client.Get(t.Context(), "/")
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "StreamResponseBody=%v", stream)
+		require.NotNil(t, response)
+		assert.Equal(t, "abc", string(response.GetBody()))
+	}
+}
+
+func TestClientImpl_GetResponseTrailers(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Trailer", "X-Checksum")
+		writeTestString(t, w, "abc")
+		w.Header().Add("X-Checksum", "first")
+		w.Header().Add("X-Checksum", "second")
+	}))
+	defer server.Close()
+
+	for _, stream := range []bool{false, true} {
+		client := newTestClient(t, &ConfigYaml{BaseUrlValue: server.URL, StreamResponseBodyValue: stream})
+		response, err := client.Get(t.Context(), "/")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"first", "second"}, response.GetHeaders()["X-Checksum"], "StreamResponseBody=%v", stream)
+	}
 }

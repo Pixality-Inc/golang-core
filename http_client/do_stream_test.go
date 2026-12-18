@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -369,10 +370,17 @@ func TestClientImpl_DoStream_ConnectTimeoutBoundsTheHandshake(t *testing.T) {
 func TestClientImpl_DoStream_KeepsTheTLSConfigOfTheFasthttpClient(t *testing.T) {
 	t.Parallel()
 
+	var connections atomic.Int32
+
 	newProtoServer := func() *httptest.Server {
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeTestChunk(t, w, r.Proto)
 		}))
+		server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		}
 		server.EnableHTTP2 = true
 		server.StartTLS()
 
@@ -397,6 +405,7 @@ func TestClientImpl_DoStream_KeepsTheTLSConfigOfTheFasthttpClient(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, response.GetBody().Close())
 	assert.Equal(t, "HTTP/2.0", string(body))
+	assert.EqualValues(t, 1, connections.Load(), "HTTP/2 negotiation must not open a probe connection")
 
 	// net/http adds h2 to NextProtos of the tls config it gets, a shared one makes fasthttp offer
 	// h2 to a host it connects to afterwards and fail on the http/2 answer
@@ -404,4 +413,60 @@ func TestClientImpl_DoStream_KeepsTheTLSConfigOfTheFasthttpClient(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, plainResponse.GetStatusCode())
 	assert.Equal(t, "HTTP/1.1", string(plainResponse.GetBody()))
+}
+
+// Reading to EOF must free the only connection slot even when Close is deferred.
+// A server can also retire that idle connection between requests.
+func TestDoStreamReusesSlotAndRecoversFromIdleClose(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestChunk(t, w, "ok")
+	}))
+	defer server.Close()
+
+	client := newDoStreamClient(t, &ConfigYaml{BaseUrlValue: server.URL, MaxConnsPerHostValue: 1})
+	defer client.streamClient.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), doStreamWaitTimeout)
+	defer cancel()
+
+	for i := range 3 {
+		if i == 2 {
+			server.CloseClientConnections()
+		}
+		resp, err := client.DoStream(ctx, http.MethodGet, "/")
+		require.NoError(t, err)
+		defer resp.GetBody().Close()
+		body, err := io.ReadAll(resp.GetBody())
+		require.NoError(t, err)
+		assert.Equal(t, "ok", string(body))
+	}
+}
+
+func TestDoStreamReturnsEarlyUploadRejection(t *testing.T) {
+	t.Parallel()
+
+	// Keep the connection open without draining the upload. A client that waits
+	// for the entire write before reading the status will block until timeout.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		controller := http.NewResponseController(w)
+		assert.NoError(t, controller.EnableFullDuplex())
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		assert.NoError(t, controller.Flush())
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	client := newDoStreamClient(t, newTestConfig(server.URL))
+	ctx, cancel := context.WithTimeout(t.Context(), doStreamWaitTimeout)
+	defer cancel()
+
+	resp, err := client.DoStream(ctx, http.MethodPut, "/", WithBody(make([]byte, 16<<20)))
+	require.NoError(t, err)
+	require.NoError(t, resp.GetBody().Close())
+	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.GetStatusCode())
 }
