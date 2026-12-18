@@ -13,6 +13,10 @@ var Default = New()
 
 type Impl struct{}
 
+func New() *Impl {
+	return &Impl{}
+}
+
 func (c *Impl) Now() time.Time {
 	return time.Now()
 }
@@ -27,8 +31,4 @@ func (c *Impl) Since(value time.Time) time.Duration {
 
 func (c *Impl) After(duration time.Duration) <-chan time.Time {
 	return time.After(duration)
-}
-
-func New() *Impl {
-	return &Impl{}
 }

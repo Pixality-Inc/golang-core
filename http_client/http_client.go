@@ -6,9 +6,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/valyala/fasthttp"
 
@@ -73,17 +77,18 @@ func NewClientImpl(
 	}
 
 	client := &fasthttp.Client{
-		Name:                     config.Name(),
-		MaxConnsPerHost:          config.MaxConnsPerHost(),
-		MaxIdleConnDuration:      config.MaxIdleConnDuration(),
-		MaxConnWaitTimeout:       config.MaxConnWaitTimeout(),
-		MaxConnDuration:          config.MaxConnDuration(),
-		ReadBufferSize:           config.ReadBufferSize(),
-		WriteBufferSize:          config.WriteBufferSize(),
-		MaxResponseBodySize:      config.MaxResponseBodySize(),
-		NoDefaultUserAgentHeader: false,
-		DisablePathNormalizing:   false,
-		StreamResponseBody:       config.StreamResponseBody(),
+		Name:                      config.Name(),
+		MaxIdemponentCallAttempts: 1, // The core retry policy owns the attempt budget.
+		MaxConnsPerHost:           config.MaxConnsPerHost(),
+		MaxIdleConnDuration:       config.MaxIdleConnDuration(),
+		MaxConnWaitTimeout:        config.MaxConnWaitTimeout(),
+		MaxConnDuration:           config.MaxConnDuration(),
+		ReadBufferSize:            config.ReadBufferSize(),
+		WriteBufferSize:           config.WriteBufferSize(),
+		MaxResponseBodySize:       config.MaxResponseBodySize(),
+		NoDefaultUserAgentHeader:  false,
+		DisablePathNormalizing:    false,
+		StreamResponseBody:        config.StreamResponseBody(),
 	}
 
 	if readTimeout := config.ReadTimeout(); readTimeout > 0 {
@@ -215,6 +220,38 @@ func (c *ClientImpl) Options(ctx context.Context, uri string, opts ...RequestOpt
 	return c.Do(ctx, http.MethodOptions, uri, opts...)
 }
 
+func shouldRetryResponse(response Response, err error) bool {
+	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+		return false
+	}
+
+	if response == nil {
+		return retry.ShouldRetry(0, err)
+	}
+
+	status := response.GetStatusCode()
+	if err == nil || status < 200 || status >= 300 {
+		return retry.ShouldRetry(status, err)
+	}
+
+	// fasthttp defaults to 200 even if the request failed before receiving headers.
+	// Retry only recognized network failures in that case.
+	return isRetryableNetworkError(err)
+}
+
+func isRetryableNetworkError(err error) bool {
+	opErr, networkError := errors.AsType[*net.OpError](err)
+	if networkError && opErr.Op == "write" && (errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)) {
+		return true
+	}
+
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, fasthttp.ErrDialTimeout) ||
+		errors.Is(err, fasthttp.ErrTLSHandshakeTimeout) ||
+		errors.Is(err, fasthttp.ErrConnectionClosed) || errors.Is(err, syscall.ECONNREFUSED) ||
+		(networkError && opErr.Op == "read")
+}
+
 func (c *ClientImpl) Do(ctx context.Context, method, uri string, opts ...RequestOption) (Response, error) {
 	cfg := applyOptions(opts...)
 
@@ -228,14 +265,7 @@ func (c *ClientImpl) Do(ctx context.Context, method, uri string, opts ...Request
 				func() (Response, error) {
 					return c.performRequest(ctx, method, uri, cfg)
 				},
-				func(response Response, err error) bool {
-					statusCode := 0
-					if response != nil {
-						statusCode = response.GetStatusCode()
-					}
-
-					return retry.ShouldRetry(statusCode, err)
-				},
+				shouldRetryResponse,
 			)
 		}
 
@@ -261,19 +291,59 @@ func (c *ClientImpl) Do(ctx context.Context, method, uri string, opts ...Request
 
 func (c *ClientImpl) GetStream(ctx context.Context, uri string, opts ...RequestOption) (StreamResponse, error) {
 	cfg := applyOptions(opts...)
+	requestTimeTracker := timetrack.New(ctx)
+	url := c.makeUrl(uri)
 
-	return c.performStreamRequest(ctx, uri, cfg)
+	// Only opening the stream is retryable. Once headers arrive, the response
+	// belongs to this attempt, including any error while reading its body.
+	body, err := retry.DoWithCondition(ctx, c.config.RetryPolicy(), c.log,
+		func() (*fasthttpStreamCloser, error) {
+			return c.openStream(ctx, url, cfg)
+		},
+		func(_ *fasthttpStreamCloser, err error) bool {
+			return err != nil && isRetryableNetworkError(err)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := body.resp
+	statusCode := resp.StatusCode()
+	if statusCode < 200 || statusCode > 299 {
+		response, readErr := bufferedResponse(resp, c.client.MaxResponseBodySize)
+		readErr = normalizeReadError(readErr)
+		_ = body.Close()
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		c.logStreamRequest(ctx, fasthttp.MethodGet, url, statusCode, response.Headers, readErr, requestTimeTracker)
+		_, statusErr := c.handleStatusCode(response)
+		if readErr != nil {
+			return nil, errors.Join(statusErr, readErr)
+		}
+
+		return nil, statusErr
+	}
+
+	headers := Headers(responseHeaders(&resp.Header))
+	c.logStreamRequest(ctx, fasthttp.MethodGet, url, statusCode, headers, nil, requestTimeTracker)
+
+	return &StreamResponseImpl{
+		StatusCode: statusCode,
+		Headers:    headers,
+		Body:       body,
+	}, nil
 }
 
-func (c *ClientImpl) performStreamRequest(ctx context.Context, uri string, cfg *RequestConfig) (StreamResponse, error) {
-	requestTimeTracker := timetrack.New(ctx)
-
+func (c *ClientImpl) openStream(ctx context.Context, url string, cfg *RequestConfig) (*fasthttpStreamCloser, error) {
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
 
 	resp.StreamBody = true
 
-	url := c.makeUrl(uri)
 	req.SetRequestURI(url)
 	req.Header.SetMethod(fasthttp.MethodGet)
 
@@ -292,11 +362,8 @@ func (c *ClientImpl) performStreamRequest(ctx context.Context, uri string, cfg *
 		err = c.client.Do(req, resp)
 	}
 
-	if ctx.Err() != nil {
-		fasthttp.ReleaseRequest(req)
-		fasthttp.ReleaseResponse(resp)
-
-		return nil, ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
 	}
 
 	if err != nil {
@@ -306,49 +373,15 @@ func (c *ClientImpl) performStreamRequest(ctx context.Context, uri string, cfg *
 		return nil, err
 	}
 
-	statusCode := resp.StatusCode()
-
-	if statusCode < 200 || statusCode > 299 {
-		body := make([]byte, len(resp.Body()))
-		copy(body, resp.Body())
-
-		headers := make(Headers)
-
-		for key, value := range resp.Header.All() {
-			k := string(key)
-			headers[k] = append(headers[k], string(value))
-		}
-
-		fasthttp.ReleaseRequest(req)
-		fasthttp.ReleaseResponse(resp)
-
-		c.logStreamRequest(ctx, fasthttp.MethodGet, url, statusCode, headers, nil, requestTimeTracker)
-
-		errResp := &ResponseImpl{StatusCode: statusCode, Body: body}
-		_, statusErr := c.handleStatusCode(errResp)
-
-		return nil, statusErr
+	reader := resp.BodyStream()
+	if reader == nil {
+		reader = http.NoBody
 	}
 
-	headers := make(Headers)
-
-	for key, value := range resp.Header.All() {
-		k := string(key)
-		headers[k] = append(headers[k], string(value))
-	}
-
-	c.logStreamRequest(ctx, fasthttp.MethodGet, url, statusCode, headers, nil, requestTimeTracker)
-
-	body := &fasthttpStreamCloser{
-		reader: resp.BodyStream(),
+	return &fasthttpStreamCloser{
+		reader: reader,
 		req:    req,
 		resp:   resp,
-	}
-
-	return &StreamResponseImpl{
-		StatusCode: statusCode,
-		Headers:    headers,
-		Body:       body,
 	}, nil
 }
 
@@ -474,6 +507,68 @@ func (c *ClientImpl) applyRequestConfig(ctx context.Context, req *fasthttp.Reque
 	return nil
 }
 
+func normalizeReadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "read" && op.Timeout() {
+		return fasthttp.ErrTimeout
+	}
+	// fasthttp v1.83 does not expose the cause of ErrBrokenChunk via Unwrap.
+	// Distinguish an interrupted read from malformed chunk syntax.
+	if chunk, ok := errors.AsType[fasthttp.ErrBrokenChunk](err); ok {
+		message := chunk.Error()
+		switch {
+		case strings.HasSuffix(message, ": "+os.ErrDeadlineExceeded.Error()):
+			return fasthttp.ErrTimeout
+		case message == io.ErrUnexpectedEOF.Error(), strings.HasSuffix(message, ": "+io.EOF.Error()):
+			return io.ErrUnexpectedEOF
+		}
+	}
+
+	return err
+}
+
+func readResponseBody(src *fasthttp.Response, limit int) ([]byte, error) {
+	if !src.IsBodyStream() {
+		data := src.Body()
+		if limit > 0 && len(data) > limit {
+			return nil, fasthttp.ErrBodyTooLarge
+		}
+		body := make([]byte, len(data))
+		copy(body, data)
+
+		return body, nil
+	}
+
+	// fasthttp ignores MaxResponseBodySize for streams. Probe one extra byte
+	// for chunked and close-delimited responses whose length is unknown.
+	reader := src.BodyStream()
+	if limit > 0 && limit < math.MaxInt {
+		if src.Header.ContentLength() > limit {
+			return nil, fasthttp.ErrBodyTooLarge
+		}
+		reader = io.LimitReader(reader, int64(limit)+1)
+	}
+
+	body, err := io.ReadAll(reader)
+	if limit > 0 && len(body) > limit {
+		return nil, fasthttp.ErrBodyTooLarge
+	}
+
+	return body, err
+}
+
+func bufferedResponse(src *fasthttp.Response, limit int) (*ResponseImpl, error) {
+	body, err := readResponseBody(src, limit)
+
+	// Trailers become available at EOF. The core API exposes them alongside headers.
+	headers := responseHeaders(&src.Header)
+	appendTrailers(headers, &src.Header)
+
+	return &ResponseImpl{StatusCode: src.StatusCode(), Headers: Headers(headers), Body: body}, err
+}
+
 // performRequest uses config timeout as fasthttp client timeout
 // ctx is checked after request to respect cancellation and deadlines
 func (c *ClientImpl) performRequest(ctx context.Context, method, uri string, cfg *RequestConfig) (Response, error) {
@@ -503,23 +598,23 @@ func (c *ClientImpl) performRequest(ctx context.Context, method, uri string, cfg
 		err = c.client.Do(req, resp)
 	}
 
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	response := &ResponseImpl{
-		StatusCode: resp.StatusCode(),
-		Headers:    make(Headers),
-		Body:       make([]byte, len(resp.Body())),
+	// A size error can leave earlier chunks in the fasthttp buffer.
+	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+		resp.ResetBody()
+	}
+	response, readErr := bufferedResponse(resp, c.client.MaxResponseBodySize)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	copy(response.Body, resp.Body())
-
-	resp.Header.VisitAll(func(key, value []byte) { // nolint:staticcheck
-		headerKey := string(key)
-		headerValue := string(value)
-		response.Headers[headerKey] = append(response.Headers[headerKey], headerValue)
-	})
+	if err == nil {
+		err = readErr
+	}
+	err = normalizeReadError(err)
 
 	c.logRequest(ctx, method, url, response, err, requestTimeTracker)
 
