@@ -76,6 +76,7 @@ config := &http_client.ConfigYaml{
     
     // retry policy
     RetryPolicyValue: &retry.ConfigYaml{
+        EnabledValue:            true,
         MaxAttemptsValue:        3,
         InitialIntervalValue:    100 * time.Millisecond,
         BackoffCoefficientValue: 2.0,
@@ -187,7 +188,8 @@ The circuit breaker automatically filters HTTP-specific errors:
 | `BaseHeaders` | Headers | nil | Headers for all requests |
 | `RetryPolicy` | retry.Policy | nil | Retry configuration |
 | `CircuitBreaker` | circuit_breaker.Config | nil | Circuit breaker configuration |
-| `StreamResponseBody` | bool | false | Stream response body (no buffering) |
+| `StreamResponseBody` | bool | false | Read bodies of unknown length after the transport retry loop. `Do` always returns a buffered body. `GetStream` always streams successful responses. |
+| `MaxResponseBodySize` | int | 0 | Maximum buffered body size in bytes for `Do` and error responses from `GetStream`. Zero means unlimited. |
 | `TLSMinVersion` | uint16 | 0 | Minimum TLS version (use TLSVersion* constants) |
 | `TLSMaxVersion` | uint16 | 0 | Maximum TLS version (use TLSVersion* constants) |
 | `TLSServerName` | string | "" | Server name for SNI |
@@ -361,6 +363,36 @@ fmt.Println(resp.GetStatusCode())
   headers, request id, redirects, connection limits); fasthttp can not bound the headers alone or
   abort a request in flight.
 
+## Converting HTTP messages
+
+`ToFastHTTPRequest` resets a reusable `FastHTTPRequest` and attaches the original
+`net/http` request body. Writing or resetting the request closes that body.
+The caller manages cancellation and deadlines. Set `DisablePathNormalizing`
+on the client for signed paths and `OPTIONS *`. The adapter also preserves
+escaped paths and repeated slashes in redirect targets used by `DoRedirects`.
+
+```go
+var dst http_client.FastHTTPRequest
+http_client.ToFastHTTPRequest(src, &dst)
+defer dst.Reset()
+
+client := fasthttp.Client{DisablePathNormalizing: true}
+defer client.CloseIdleConnections()
+var resp fasthttp.Response
+err := client.Do(&dst.Request, &resp)
+```
+
+Use `dst.Host()` and `dst.RequestURI()` to inspect the dial host and target.
+The embedded `dst.Request.RequestURI()` can reset the scheme and dial address
+in fasthttp. Pass `&dst.Request` directly to the client for sending.
+The default `Host` follows redirects. A `Host` that differs from the URL host
+stays fixed without changing the address used to connect.
+
+`ToHTTPResponse(src, req)` copies a buffered fasthttp response into a
+`*http.Response`. You can release the source immediately. The function returns
+`nil` for a streaming response and leaves its body untouched. Use `DoStream`
+when the response must remain a stream.
+
 ## Request Options
 
 All request options can be combined in any order:
@@ -442,22 +474,91 @@ response, err := externalClient.UploadWithBody(ctx, contentType, body)
 
 ### How timeouts and context work
 
-The client uses `Config.Timeout()` as the main timeout for the underlying fasthttp request:
+`Do` sets the fasthttp request timeout to `Config.Timeout()` and reports
+network read timeouts as `fasthttp.ErrTimeout` in both buffering modes.
 
-- `Timeout()` is passed to `fasthttp.Client.DoTimeout` as the request timeout
-- `context.Context` is checked after the request is finished to return `ctx.Err()` if the context was canceled or exceeded
+`Do` checks the context when fasthttp returns and again after buffering any
+remaining response body. Before the first check, fasthttp may already have
+read the body, retried the request or followed redirects. `GetStream` checks
+the context after opening the stream and after buffering an error response.
+Cancellation cannot interrupt a blocked fasthttp read. The next context
+check returns `ctx.Err()`.
 
-This means that the actual request duration is primarily limited by `Timeout()`, not by the context deadline. If stricter context based cancellation is required, the caller should choose an appropriate `Timeout()` value for the client configuration.
+Successful `GetStream` responses can exceed `MaxResponseBodySize` because
+the caller reads the body directly. Close the body even for a 204 response.
+The downloader uses the same limit for `Download`. Its default of zero allows
+any size, so configure an explicit limit when buffering untrusted downloads.
+
+### Redirects and body limits
+
+With `FollowRedirects` enabled, `Do` can discard an intermediate response
+body and follow its `Location`. The size limit still applies to the final response.
+
+- If `Content-Length` exceeds a positive `MaxResponseBodySize`, the client
+  closes the intermediate body without waiting for its contents.
+- If the length is unknown, buffered mode discards the body once the decoder
+  returns more bytes than the limit allows. With `StreamResponseBody` enabled,
+  the client can follow the redirect without reading that body.
+
+For chunked responses, the decoder can wait for the trailing `CRLF` before
+returning the last bytes of a chunk. If the server stalls there, buffered mode
+can block even when the server has already sent more than the limit. Set a
+positive `ReadTimeout` or `Timeout` to bound the wait. An interrupted read
+before the client detects the excess can trigger a retry of the original request.
+
+With `FollowRedirects` enabled, `Do` handles redirects without `Location` as follows.
+
+- If the read succeeds within the limit, `Do` preserves the body and returns
+  `fasthttp.ErrMissingLocation`.
+- If the client detects an oversized body, `Do` discards it and `errors.Is`
+  matches both `fasthttp.ErrMissingLocation` and `fasthttp.ErrBodyTooLarge`.
+- If the read fails before the client detects a size violation, the read
+  error (for example, `io.ErrUnexpectedEOF`) takes precedence over
+  `fasthttp.ErrMissingLocation`.
 
 ### How retries work
 
-When a retry policy is configured, the client uses the `retry` package with the following defaults:
+The client copies the retry policy at construction. Create a new client to
+apply changes to the policy.
+
+When `RetryPolicy` is absent or disabled, fasthttp can retry `GET`, `HEAD`
+and `PUT` on transport failures, including a keep-alive connection closed by
+the server while idle. The default limit is five attempts including the first.
+For `Do` with `StreamResponseBody` enabled, fasthttp can retry an incomplete
+fixed-length response. For chunked responses and bodies delimited by closing
+the connection, `Do` returns the bytes received and any read error without
+repeating the request. Bodies exceeding `MaxResponseBodySize` are discarded.
+All attempts share the request timeout, while `ReadTimeout` applies per attempt.
+HTTP status codes alone do not trigger these retries.
+
+When `RetryPolicy` is enabled, core controls retries and disables fasthttp's
+internal retries. `MaxAttempts` includes the first attempt. Redirects can add
+HTTP requests within an attempt.
+
+To make a single attempt, configure the policy explicitly.
+
+```yaml
+retry_policy:
+  enabled: true
+  max_attempts: 1
+```
+
+`GetStream` and the downloader's `DownloadStream` use the retry policy for
+network failures while opening the stream. Once the final response headers arrive,
+HTTP status errors and body read errors are returned without another request.
+
+#### Buffered requests with `Do` and an enabled retry policy
 
 - `ShouldRetry` retries on 5xx and 429 status codes
 - `ShouldRetry` does not retry on 4xx status codes except 429
-- when status code is zero it retries on network timeouts temporary errors and most non context errors
+- The client retries refused connections and timeouts during dialing, TLS handshakes and reads.
+- A broken pipe or connection reset while writing a request can trigger a retry within the same attempt budget.
+- A premature EOF in the response headers or body can trigger a retry. Malformed chunk syntax alone does not trigger a retry.
+- With `FollowRedirects` enabled, a network error while reading an intermediate redirect can restart the request within `MaxAttempts`.
+- The client discards any partial body on `fasthttp.ErrBodyTooLarge` and does not retry.
+- With no status code, `ShouldRetry` retries most errors except context cancellation and deadline expiration.
 
-#### Idempotency
+#### Idempotency with an enabled retry policy
 
 By default the client only retries **idempotent** requests, i.e. methods that are safe to repeat (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`). Non-idempotent requests (`POST`, `PATCH`) are **not** retried, so a request whose first attempt may already have reached the server (for example creating a resource) is not sent twice.
 
@@ -466,21 +567,27 @@ To retry non-idempotent requests as well, enable the option on the retry policy.
 ```go
 // programmatically
 config.RetryPolicyValue = &retry.ConfigYaml{
+    EnabledValue:            true,
+    MaxAttemptsValue:        3,
     RetryNonIdempotentValue: true,
 }
 
 // or when building a policy
-retry.NewPolicy(retry.WithRetryNonIdempotent(true))
+retry.NewPolicy(retry.WithEnabled(true), retry.WithRetryNonIdempotent(true))
 ```
 
 ```yaml
 # via YAML config
 retry_policy:
+  enabled: true
+  max_attempts: 3
   retry_non_idempotent: true
 ```
 
 ```bash
 # via environment variable (RETRY_POLICY env-prefix + field env name)
+RETRY_POLICY_ENABLED=true
+RETRY_POLICY_MAX_ATTEMPTS=3
 RETRY_POLICY_RETRY_NON_IDEMPOTENT=true
 ```
 
