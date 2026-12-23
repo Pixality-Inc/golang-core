@@ -23,7 +23,8 @@ type RequestOption func(*RequestConfig)
 
 // ClientConfig configuration for http client constructor
 type ClientConfig struct {
-	CircuitBreaker circuit_breaker.CircuitBreaker
+	CircuitBreaker       circuit_breaker.CircuitBreaker
+	ProxyFromEnvironment bool
 }
 
 // Option option for configuring http client
@@ -103,6 +104,13 @@ func WithQueryParams(params QueryParams) RequestOption {
 func WithCircuitBreaker(cb circuit_breaker.CircuitBreaker) Option {
 	return func(cfg *ClientConfig) {
 		cfg.CircuitBreaker = cb
+	}
+}
+
+// WithProxyFromEnvironment enables per-host proxy selection for the shared fasthttp pool
+func WithProxyFromEnvironment() Option {
+	return func(cfg *ClientConfig) {
+		cfg.ProxyFromEnvironment = true
 	}
 }
 

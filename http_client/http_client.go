@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/valyala/fasthttp"
 
@@ -55,6 +56,7 @@ type ClientImpl struct {
 	log            logger.Loggable
 	config         Config
 	client         *fasthttp.Client
+	hosts          *hostRegistry
 	streamClient   *http.Client
 	retryPolicy    retry.Policy
 	circuitBreaker circuit_breaker.CircuitBreaker
@@ -91,6 +93,28 @@ func NewClientImpl(
 		DisablePathNormalizing:   false,
 	}
 
+	client.DialDualStack = clientConfig.ProxyFromEnvironment
+	hosts := &hostRegistry{}
+	client.ConfigureClient = func(host *fasthttp.HostClient) error {
+		if transport, ok := host.Transport.(responseTransport); ok && host.MaxConnWaitTimeout > 0 {
+			limit := host.MaxConns
+			if limit <= 0 {
+				limit = fasthttp.DefaultMaxConnsPerHost
+			}
+			transport.slots = make(chan struct{}, limit)
+			transport.waitTimeout = host.MaxConnWaitTimeout
+			host.MaxConnWaitTimeout = 0
+			host.Transport = transport
+		}
+
+		if err := configureDial(host, clientConfig.ProxyFromEnvironment); err != nil {
+			return err
+		}
+		hosts.add(host)
+
+		return nil
+	}
+
 	// Choose one retry mechanism for the lifetime of the client.
 	policy := snapshotRetryPolicy(config.RetryPolicy())
 	if policy != nil {
@@ -121,6 +145,7 @@ func NewClientImpl(
 		log:            log,
 		config:         config,
 		client:         client,
+		hosts:          hosts,
 		streamClient:   newStreamClient(config, tlsConfig, streamConnectTimeout(config.Timeout())),
 		retryPolicy:    policy,
 		circuitBreaker: circuitBreaker,
@@ -130,6 +155,8 @@ func NewClientImpl(
 // Decode chunks through BodyStream even in buffered mode. On a truncated
 // chunk, fasthttp's buffered decoder can include the trailing CR in the body.
 type responseTransport struct {
+	slots           hostSlots
+	waitTimeout     time.Duration
 	stream          bool
 	followRedirects func() bool
 }
@@ -137,13 +164,36 @@ type responseTransport struct {
 func (t responseTransport) RoundTrip(
 	client *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response,
 ) (bool, error) {
+	if call, ok := req.UserValue(sdkContextKey{}).(*sdkRequest); ok {
+		// the SDK and the native client have independent retry and redirect rules
+		return false, call.roundTrip(client, req, resp)
+	}
+
+	var deadline time.Time
+	budget, hasBudget := req.UserValue(nativeDeadlineKey{}).(*nativeBudget)
+	if hasBudget {
+		if budget.deadline.IsZero() {
+			budget.deadline = phaseDeadline(time.Time{}, budget.timeout)
+		}
+		deadline = budget.deadline
+	}
+	retry, err := t.nativeResponse(client, req, resp, deadline)
+	if hasBudget && err == nil && fasthttp.StatusCodeIsRedirect(resp.StatusCode()) {
+		// fasthttp shares one timeout across retries and starts a new one per redirect
+		budget.deadline = time.Time{}
+	}
+
+	return retry, err
+}
+
+func (t responseTransport) nativeResponse(client *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time) (bool, error) {
 	if resp.StreamBody {
 		// GetStream owns the body as soon as the headers arrive.
-		return fasthttp.DefaultTransport.RoundTrip(client, req, resp)
+		return nativeRoundTrip(client, req, resp, deadline)
 	}
 
 	resp.StreamBody = true
-	canRetry, err := fasthttp.DefaultTransport.RoundTrip(client, req, resp)
+	canRetry, err := nativeRoundTrip(client, req, resp, deadline)
 	resp.StreamBody = false // fasthttp preserves this flag across attempts and redirects.
 	if err != nil || !resp.IsBodyStream() {
 		return canRetry, err
@@ -691,7 +741,10 @@ func (c *ClientImpl) performRequest(ctx context.Context, method, uri string, cfg
 		return nil, err
 	}
 
-	req.SetTimeout(c.config.Timeout())
+	if timeout := c.config.Timeout(); timeout > 0 {
+		req.SetUserValue(nativeDeadlineKey{}, &nativeBudget{timeout: timeout})
+		req.SetTimeout(timeout)
+	}
 
 	var err error
 
