@@ -363,6 +363,61 @@ fmt.Println(resp.GetStatusCode())
   headers, request id, redirects, connection limits); fasthttp can not bound the headers alone or
   abort a request in flight.
 
+## SDK transport
+
+`*ClientImpl` implements `http.RoundTripper` for SDKs that accept a standard
+`*http.Client`. The transport shares the fasthttp connection pool, TLS settings,
+buffer sizes, connection limits and timeouts with ordinary calls on the same
+instance. The `Client` interface is unchanged.
+
+```go
+transport, err := http_client.NewClientImpl(log, config, http_client.WithProxyFromEnvironment())
+if err != nil {
+    return err
+}
+defer transport.CloseIdleConnections()
+
+sdkClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+```
+
+- The SDK supplies the complete URL and headers. Base URL, base headers, request
+  ID injection, circuit breaker and application retry policy are bypassed.
+  HTTP status codes including redirects are returned to the caller.
+  Redirects are controlled by the outer `http.Client`.
+- A bodyless GET or HEAD can be replayed once if a reused connection closes
+  before the first response byte. When pool waiting is enabled, SDK and native
+  requests share a queue per host. Cancellation interrupts pool waits,
+  dialing, proxy negotiation, active I/O and TLS shutdown. An early server response can end
+  an upload before the request body is complete. Headers are flushed before
+  the first blocking body read. With `Expect: 100-continue`, the body waits for
+  permission for up to one second. A final response stops an unfinished upload
+  without interrupting the response body. The read timeout starts on the first
+  response byte or at the end of the upload, whichever comes first. After an
+  informational response the timer pauses until the next response or the end
+  of the upload. A fixed-length body is flushed as soon as the declared byte
+  count is reached, before the adapter checks for excess data. The flush
+  ends the write timeout and starts the read timeout even if the body source
+  has yet to signal EOF. A successful status cannot mask an earlier error
+  reading the request body or a detected length mismatch. After a socket
+  write failure, the transport waits up to 100 ms for a rejection to start.
+  Without a read timeout or request deadline, a partial header then has up
+  to one second to complete. These limits do not apply to the response body.
+- Responses are buffered with bounded preallocation. HTTPS responses include
+  the TLS connection state. An explicitly empty `User-Agent` suppresses the header.
+- Automatic gzip decoding applies when the transport adds `Accept-Encoding: gzip`.
+  Truncated bodies, body read timeouts, size limit violations and malformed
+  gzip are reported by
+  `Body.Read` so status codes, headers and redirects remain available. The
+  response size limit also bounds decompression.
+  Streaming responses remain available through `DoStream`. CONNECT tunnels and
+  protocol upgrades are unsupported.
+- `WithProxyFromEnvironment()` enables proxy selection for the entire fasthttp
+  pool per destination. HTTP proxies must support CONNECT. The TCP connection
+  and proxy handshake share the request deadline. The default dial timeout
+  applies if no deadline is set. CONNECT uses the configured read buffer.
+  Direct SDK calls support both IPv4 and IPv6. SOCKS5 is supported.
+  The separate streaming transport used by `DoStream` is unaffected.
+
 ## Converting HTTP messages
 
 `ToFastHTTPRequest` resets a reusable `FastHTTPRequest` and attaches the original
@@ -528,7 +583,8 @@ For `Do` with `StreamResponseBody` enabled, fasthttp can retry an incomplete
 fixed-length response. For chunked responses and bodies delimited by closing
 the connection, `Do` returns the bytes received and any read error without
 repeating the request. Bodies exceeding `MaxResponseBodySize` are discarded.
-All attempts share the request timeout, while `ReadTimeout` applies per attempt.
+Retries share the request timeout within each redirect hop. Each hop gets a new
+timeout, while `ReadTimeout` applies per attempt.
 HTTP status codes alone do not trigger these retries.
 
 When `RetryPolicy` is enabled, core controls retries and disables fasthttp's
