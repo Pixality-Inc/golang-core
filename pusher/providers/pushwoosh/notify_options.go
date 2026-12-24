@@ -5,11 +5,12 @@ import "time"
 type NotifyOption = func(options *NotifyOptions)
 
 type NotifyOptions struct {
-	UsersIds   []string
-	DevicesIds []string
-	PushTokens []string
-	SendAt     *time.Time
-	SendAfter  *time.Duration
+	UsersIds      []string
+	DevicesIds    []string
+	PushTokens    []string
+	SendAt        *time.Time
+	SendAfter     *time.Duration
+	TransactionId string
 }
 
 func NewNotifyOptions() *NotifyOptions {
@@ -55,5 +56,14 @@ func WithSendAt(sendAt time.Time) NotifyOption {
 func WithSendAfter(sendAfter time.Duration) NotifyOption {
 	return func(options *NotifyOptions) {
 		options.SendAfter = &sendAfter
+	}
+}
+
+// WithTransactionId sets the idempotency key of the message, a random one by default. pushwoosh
+// remembers it for 5 minutes and matches it alone: another message sent with the same key in that
+// time is dropped, so the key must be unique per message
+func WithTransactionId(transactionId string) NotifyOption {
+	return func(options *NotifyOptions) {
+		options.TransactionId = transactionId
 	}
 }
