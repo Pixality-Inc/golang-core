@@ -71,12 +71,17 @@ type Notify struct {
 	Schedule                 *Schedule      `json:"schedule,omitempty"`
 }
 
+// NotifyTransactionalRequest carries transaction_id next to the message: a repeat of a request with
+// the same id within 5 minutes returns the first message code and sends nothing
 type NotifyTransactionalRequest struct {
 	Transactional Notify `json:"transactional"`
+	TransactionId string `json:"transaction_id"`
 }
 
+// NotifySegmentRequest carries transaction_id the way NotifyTransactionalRequest does
 type NotifySegmentRequest struct {
-	Segment Notify `json:"segment"`
+	Segment       Notify `json:"segment"`
+	TransactionId string `json:"transaction_id"`
 }
 
 type NotifyResponse struct {

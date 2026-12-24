@@ -9,14 +9,24 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	http "github.com/pixality-inc/golang-core/http_client"
 	"github.com/pixality-inc/golang-core/logger"
 	"github.com/pixality-inc/golang-core/pusher"
+	"github.com/pixality-inc/golang-core/retry"
 	"github.com/valyala/fasthttp"
 )
 
 const (
 	defaultTimeout = 30 * time.Second
+
+	// pushwoosh drops an idle connection earlier than the 90 seconds the http client keeps one by
+	// default (seen after 35 seconds), and a request sent into a dropped connection fails
+	maxIdleConnDuration = 15 * time.Second
+
+	maxAttempts          = 3
+	retryInitialInterval = 200 * time.Millisecond
+	retryMaxInterval     = time.Second
 
 	authorizationHeader = "Authorization"
 	authorizationScheme = "Token "
@@ -79,10 +89,21 @@ func NewClient(config ClientConfig) (Client, error) {
 	// the write timeout bounds the tls handshake: without it fasthttp runs the handshake lazily
 	// inside the request write and waits for the server hello with no deadline at all
 	httpConfig := http.ConfigYaml{
-		BaseUrlValue:      config.BaseApiUrl(),
-		NameValue:         "pushwoosh",
-		TimeoutValue:      timeout,
-		WriteTimeoutValue: &timeout,
+		BaseUrlValue:             config.BaseApiUrl(),
+		NameValue:                "pushwoosh",
+		TimeoutValue:             timeout,
+		WriteTimeoutValue:        &timeout,
+		MaxIdleConnDurationValue: maxIdleConnDuration,
+		// every method is a post that is safe to repeat: a device ends up registered or unregistered
+		// all the same, and a message is deduplicated by its transaction id
+		RetryPolicyValue: &retry.ConfigYaml{
+			EnabledValue:            true,
+			MaxAttemptsValue:        maxAttempts,
+			InitialIntervalValue:    retryInitialInterval,
+			BackoffCoefficientValue: 2,
+			MaxIntervalValue:        retryMaxInterval,
+			RetryNonIdempotentValue: true,
+		},
 	}
 
 	httpClient, err := http.NewClientImpl(log, &httpConfig)
@@ -220,6 +241,11 @@ func (c *ClientImpl) Notify(
 		Schedule:    schedule,
 	}
 
+	transactionId := requestOptions.TransactionId
+	if transactionId == "" {
+		transactionId = uuid.NewString()
+	}
+
 	checkResponse := func(httpResponse http.Response, err error) (*NotifyResult, error) {
 		if err != nil {
 			return nil, wrapRequestError(ErrNotify, httpResponse, err)
@@ -249,6 +275,7 @@ func (c *ClientImpl) Notify(
 			"/messaging/v2/notify",
 			http.WithJsonBody(NotifyTransactionalRequest{
 				Transactional: notify,
+				TransactionId: transactionId,
 			}),
 			c.serverAuthorization(),
 		)
@@ -260,7 +287,8 @@ func (c *ClientImpl) Notify(
 			ctx,
 			"/messaging/v2/notify",
 			http.WithJsonBody(NotifySegmentRequest{
-				Segment: notify,
+				Segment:       notify,
+				TransactionId: transactionId,
 			}),
 			c.serverAuthorization(),
 		)
